@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Reddit Analyzer — 抓取当天热度最高的帖子及其高赞评论，输出 Markdown。
+"""Reddit Analyzer — 抓取 Reddit 热帖并输出 Markdown。
 
-数据来源：Reddit 官方只读 API（app-only OAuth）。
-  公开 .json 接口已被 Reddit 边缘反爬封锁，故改走 oauth.reddit.com。
+支持两种数据源：
+  1. API 模式（默认）：走 Reddit 官方只读 API（app-only OAuth），可抓热帖 + 高赞评论
+  2. RSS 模式：免凭据，轻量抓取帖子标题、原帖链接与正文摘要
 
-前置准备（一次性，约3分钟，免费）：
+API 模式前置准备（一次性，约 3 分钟，免费）：
   1. 登录 https://www.reddit.com/prefs/apps ，点 "create another app..."
-  2. 类型选 "script"，redirect uri 随便填 http://localhost:8080
+  2. 类型选 "script"，redirect uri 可填 http://localhost:8080
   3. 创建后：client_id 是 app 名称下方那串字符；secret 是 "secret" 字段
   4. 设置环境变量：
        export REDDIT_CLIENT_ID=你的id
@@ -15,22 +16,33 @@
 翻译：当前版本不翻译，translate() 留作扩展位，将来接 Claude API 即可生成中英对照。
 
 用法示例：
-    python3 reddit_analyzer.py                          # 默认 r/popular，前5帖，每帖前5条评论
-    python3 reddit_analyzer.py -r technology -p 8 -c 6  # 指定子版块/帖子数/评论数
-    python3 reddit_analyzer.py -r AskReddit -o out.md   # 指定输出文件
+    python3 reddit_analyzer.py                                    # 默认 API 模式，r/popular
+    python3 reddit_analyzer.py -s api -r technology -p 8 -c 6     # API：抓热帖 + 高赞评论
+    python3 reddit_analyzer.py -s rss -r AskReddit -t week        # RSS：免凭据抓帖子摘要
+    python3 reddit_analyzer.py -s rss -r Python -o out.md         # 指定输出文件
 """
 import argparse
+import html
 import os
+import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import requests
 
 # OAuth 鉴权后所有数据请求都走这个 host（公开 www.reddit.com/.json 已被封）
 BASE = "https://oauth.reddit.com"
+RSS_BASE = "https://www.reddit.com"
 TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
-USER_AGENT = "macos:reddit-analyzer:v0.1 (by /u/learner)"
+USER_AGENT = "macos:reddit-analyzer:v0.2 (by /u/learner)"
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+DEFAULT_SUBREDDIT = "popular"
+DEFAULT_POSTS = 5
+DEFAULT_COMMENTS = 5
+DEFAULT_TIME = "day"
 
 # 取到 token 后填充，附在每个请求头里
 HEADERS = {"User-Agent": USER_AGENT}
@@ -73,29 +85,61 @@ def fetch_json(url, params=None, retries=3):
     raise RuntimeError(f"多次重试后仍失败: {url}")
 
 
-def get_top_posts(subreddit, limit, time_filter="day"):
-    """取某子版块当天热度最高的帖子列表。"""
+def fetch_text(url, params=None, retries=3):
+    """带重试地拉取文本内容（RSS/Atom）。失败抛异常。"""
+    for attempt in range(retries):
+        resp = requests.get(url, headers=HEADERS, params=params, timeout=15)
+        if resp.status_code == 200:
+            return resp.text
+        if resp.status_code == 429:
+            wait = 2 ** attempt
+            print(f"  [限流] 等待 {wait}s 重试...", file=sys.stderr)
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+    raise RuntimeError(f"多次重试后仍失败: {url}")
+
+
+def absolute_reddit_url(path_or_url):
+    """把相对 permalink 统一转成绝对 Reddit URL。"""
+    if not path_or_url:
+        return ""
+    if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
+        return path_or_url
+    return f"{RSS_BASE}{path_or_url}"
+
+
+def normalize_api_post(d, fallback_subreddit):
+    """把 API 返回的帖子数据整理成统一结构。"""
+    permalink = absolute_reddit_url(d.get("permalink", ""))
+    return {
+        "title": d.get("title", ""),
+        "score": d.get("score", 0),
+        "author": d.get("author", "[deleted]"),
+        "num_comments": d.get("num_comments", 0),
+        "permalink": permalink,
+        "url": d.get("url") or permalink,
+        "selftext": d.get("selftext", "").strip(),
+        "subreddit": d.get("subreddit", fallback_subreddit),
+        "comments": [],
+        "source": "api",
+    }
+
+
+def get_top_posts_api(subreddit, limit, time_filter=DEFAULT_TIME):
+    """取某子版块热度最高的帖子列表（API 模式）。"""
     url = f"{BASE}/r/{subreddit}/top.json"
     data = fetch_json(url, params={"t": time_filter, "limit": limit})
     posts = []
     for child in data["data"]["children"]:
-        d = child["data"]
-        posts.append({
-            "title": d.get("title", ""),
-            "score": d.get("score", 0),
-            "author": d.get("author", "[deleted]"),
-            "num_comments": d.get("num_comments", 0),
-            "permalink": d.get("permalink", ""),
-            "url": d.get("url", ""),
-            "selftext": d.get("selftext", "").strip(),
-            "subreddit": d.get("subreddit", subreddit),
-        })
+        posts.append(normalize_api_post(child["data"], subreddit))
     return posts
 
 
-def get_top_comments(permalink, limit):
-    """取某帖子下高赞评论（按 score 降序，过滤置顶机器人/已删除）。"""
-    url = f"{BASE}{permalink}.json"
+def get_top_comments_api(permalink, limit):
+    """取某帖子下高赞评论（API 模式）。"""
+    path = urlsplit(permalink).path if permalink.startswith("http") else permalink
+    url = f"{BASE}{path}.json"
     data = fetch_json(url, params={"limit": 100, "sort": "top"})
     # 返回结构是 [帖子, 评论]，评论在 data[1]
     comment_listing = data[1]["data"]["children"]
@@ -116,26 +160,97 @@ def get_top_comments(permalink, limit):
     return comments[:limit]
 
 
+def strip_html_text(raw_html):
+    """把 RSS entry 中的 HTML 摘要压平成纯文本。"""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", raw_html or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"\s*submitted by\s+/u/.*?\[comments\]\s*$",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text.strip()
+
+
+def normalize_rss_entry(entry, fallback_subreddit):
+    """把 RSS entry 整理成与 API 模式一致的帖子结构。"""
+    title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+    link_el = entry.find("atom:link", ATOM_NS)
+    permalink = absolute_reddit_url(link_el.attrib.get("href", "") if link_el is not None else "")
+
+    author_name = entry.findtext("atom:author/atom:name", default="[deleted]", namespaces=ATOM_NS)
+    author = author_name[3:] if author_name.startswith("/u/") else author_name
+
+    category = entry.find("atom:category", ATOM_NS)
+    subreddit = fallback_subreddit
+    if category is not None:
+        label = category.attrib.get("label", "")
+        term = category.attrib.get("term", "")
+        subreddit = label.removeprefix("r/") or term or fallback_subreddit
+
+    content = entry.findtext("atom:content", default="", namespaces=ATOM_NS)
+    summary = entry.findtext("atom:summary", default="", namespaces=ATOM_NS)
+    body = strip_html_text(content or summary)
+
+    return {
+        "title": title,
+        "score": None,
+        "author": author,
+        "num_comments": None,
+        "permalink": permalink,
+        "url": permalink,
+        "selftext": body,
+        "subreddit": subreddit,
+        "comments": [],
+        "source": "rss",
+    }
+
+
+def get_top_posts_rss(subreddit, limit, time_filter=DEFAULT_TIME):
+    """从 Reddit 的 RSS/Atom feed 里抓帖子（免凭据）。"""
+    url = f"{RSS_BASE}/r/{subreddit}/top/.rss"
+    xml_text = fetch_text(url, params={"t": time_filter})
+    root = ET.fromstring(xml_text)
+    entries = root.findall("atom:entry", ATOM_NS)
+    return [normalize_rss_entry(entry, subreddit) for entry in entries[:limit]]
+
+
 def translate(text):
     """扩展位：将来接 Claude API 返回中文译文。当前返回 None 表示不翻译。"""
     return None
 
 
-def render_markdown(posts, subreddit, time_filter):
+def fmt_metric(value):
+    """把缺失指标显示成 N/A，避免误导成真实的 0。"""
+    return "N/A" if value is None else str(value)
+
+
+def render_markdown(posts, subreddit, time_filter, source):
     """把抓到的数据渲染成 Markdown 字符串。"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    source_label = {
+        "api": "Reddit 官方 API（OAuth）",
+        "rss": "Reddit RSS（best-effort）",
+    }[source]
     lines = [
         f"# Reddit 热帖摘录 · r/{subreddit}",
         "",
-        f"> 时间范围：{time_filter} ｜ 生成于：{now} ｜ 数据源：Reddit 公开 JSON",
+        f"> 时间范围：{time_filter} ｜ 生成于：{now} ｜ 数据源：{source_label}",
         "",
     ]
+    if source == "rss":
+        lines.extend([
+            "> 说明：RSS 模式免凭据，但不含可靠的热度分数/评论数，也不抓高赞评论；正文为 feed 摘要。",
+            "",
+        ])
     for i, post in enumerate(posts, 1):
         lines.append(f"## {i}. {post['title']}")
         lines.append("")
         lines.append(
-            f"**👍 {post['score']}** ｜ 💬 {post['num_comments']} ｜ "
-            f"u/{post['author']} ｜ [原帖](https://www.reddit.com{post['permalink']})"
+            f"**👍 {fmt_metric(post['score'])}** ｜ "
+            f"💬 {fmt_metric(post['num_comments'])} ｜ "
+            f"u/{post['author']} ｜ [原帖]({post['permalink']})"
         )
         lines.append("")
         if post["selftext"]:
@@ -149,7 +264,7 @@ def render_markdown(posts, subreddit, time_filter):
             lines.append("**高赞评论：**")
             lines.append("")
             for c in comments:
-                lines.append(f"- **(👍 {c['score']}) u/{c['author']}**: {c['body']}")
+                lines.append(f"- **(👍 {fmt_metric(c['score'])}) u/{c['author']}**: {c['body']}")
                 zh = translate(c["body"])
                 if zh:
                     lines.append(f"  - 🀄 {zh}")
@@ -160,35 +275,64 @@ def render_markdown(posts, subreddit, time_filter):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Reddit 当天热帖 + 高赞评论摘录工具")
-    parser.add_argument("-r", "--subreddit", default="popular", help="子版块名（默认 popular）")
-    parser.add_argument("-p", "--posts", type=int, default=5, help="抓取的帖子数（默认5）")
-    parser.add_argument("-c", "--comments", type=int, default=5, help="每帖取多少条高赞评论（默认5）")
-    parser.add_argument("-t", "--time", default="day",
-                        choices=["hour", "day", "week", "month", "year", "all"],
-                        help="热度时间范围（默认 day）")
-    parser.add_argument("-o", "--output", default=None, help="输出 md 文件名（默认按日期命名）")
+    parser = argparse.ArgumentParser(description="Reddit 热帖摘录工具（支持 API / RSS）")
+    parser.add_argument(
+        "-s",
+        "--source",
+        default="api",
+        choices=["api", "rss"],
+        help="数据源：api=官方 OAuth 接口，rss=免凭据 RSS（默认 api）",
+    )
+    parser.add_argument(
+        "-r",
+        "--subreddit",
+        default=DEFAULT_SUBREDDIT,
+        help=f"子版块名（默认 {DEFAULT_SUBREDDIT}）",
+    )
+    parser.add_argument("-p", "--posts", type=int, default=DEFAULT_POSTS, help=f"抓取的帖子数（默认{DEFAULT_POSTS}）")
+    parser.add_argument(
+        "-c",
+        "--comments",
+        type=int,
+        default=DEFAULT_COMMENTS,
+        help=f"每帖取多少条高赞评论（默认{DEFAULT_COMMENTS}，仅 API 模式生效）",
+    )
+    parser.add_argument(
+        "-t",
+        "--time",
+        default=DEFAULT_TIME,
+        choices=["hour", "day", "week", "month", "year", "all"],
+        help=f"热度时间范围（默认 {DEFAULT_TIME}）",
+    )
+    parser.add_argument("-o", "--output", default=None, help="输出 md 文件名（默认按日期+source 命名）")
     args = parser.parse_args()
 
-    authenticate()
-    print(f"📡 抓取 r/{args.subreddit} 的 top {args.posts} 帖（{args.time}）...")
-    posts = get_top_posts(args.subreddit, args.posts, args.time)
-    print(f"✅ 拿到 {len(posts)} 个帖子，开始抓评论...")
+    if args.source == "api":
+        authenticate()
+        print(f"📡 [API] 抓取 r/{args.subreddit} 的 top {args.posts} 帖（{args.time}）...")
+        posts = get_top_posts_api(args.subreddit, args.posts, args.time)
+        print(f"✅ 拿到 {len(posts)} 个帖子，开始抓评论...")
+        for i, post in enumerate(posts, 1):
+            print(f"  [{i}/{len(posts)}] {post['title'][:50]}...")
+            try:
+                post["comments"] = get_top_comments_api(post["permalink"], args.comments)
+            except Exception as e:
+                print(f"    ⚠️ 评论抓取失败：{e}", file=sys.stderr)
+                post["comments"] = []
+            time.sleep(1)  # 友好限速，避免被 Reddit 限流
+    else:
+        print(f"📡 [RSS] 抓取 r/{args.subreddit} 的 top feed（{args.time}，best-effort）...")
+        print("ℹ️ RSS 模式只抓帖子与摘要，不抓高赞评论；热度分数/评论数可能缺失。", file=sys.stderr)
+        if args.time != DEFAULT_TIME:
+            print("ℹ️ RSS 通过 /top/.rss?t=... 获取结果，排序语义不保证与 API 完全一致。", file=sys.stderr)
+        posts = get_top_posts_rss(args.subreddit, args.posts, args.time)
+        print(f"✅ RSS 解析完成，拿到 {len(posts)} 个帖子")
 
-    for i, post in enumerate(posts, 1):
-        print(f"  [{i}/{len(posts)}] {post['title'][:50]}...")
-        try:
-            post["comments"] = get_top_comments(post["permalink"], args.comments)
-        except Exception as e:
-            print(f"    ⚠️ 评论抓取失败：{e}", file=sys.stderr)
-            post["comments"] = []
-        time.sleep(1)  # 友好限速，避免被 Reddit 限流
-
-    md = render_markdown(posts, args.subreddit, args.time)
-    out = args.output or f"reddit_{args.subreddit}_{datetime.now().strftime('%Y%m%d')}.md"
+    md = render_markdown(posts, args.subreddit, args.time, args.source)
+    out = args.output or f"reddit_{args.subreddit}_{args.source}_{datetime.now().strftime('%Y%m%d')}.md"
     with open(out, "w", encoding="utf-8") as f:
         f.write(md)
-    print(f"\n🎉 完成！已写入 {out}（{len(posts)} 帖）")
+    print(f"\n🎉 完成！已写入 {out}（{len(posts)} 帖，source={args.source}）")
 
 
 if __name__ == "__main__":
