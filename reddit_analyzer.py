@@ -3,7 +3,7 @@
 
 支持两种数据源：
   1. API 模式（默认）：走 Reddit 官方只读 API（app-only OAuth），可抓热帖 + 高赞评论
-  2. RSS 模式：免凭据，轻量抓取帖子标题、原帖链接与正文摘要
+  2. RSS 模式：免凭据先抓帖子，再 best-effort 尝试通过 public `.json` 抓评论
 
 API 模式前置准备（一次性，约 3 分钟，免费）：
   1. 登录 https://www.reddit.com/prefs/apps ，点 "create another app..."
@@ -18,7 +18,7 @@ API 模式前置准备（一次性，约 3 分钟，免费）：
 用法示例：
     python3 reddit_analyzer.py                                    # 默认 API 模式，r/popular
     python3 reddit_analyzer.py -s api -r technology -p 8 -c 6     # API：抓热帖 + 高赞评论
-    python3 reddit_analyzer.py -s rss -r AskReddit -t week        # RSS：免凭据抓帖子摘要
+    python3 reddit_analyzer.py -s rss -r AskReddit -p 8 -c 3      # RSS：免凭据抓帖子，并 best-effort 尝试评论
     python3 reddit_analyzer.py -s rss -r Python -o out.md         # 指定输出文件
 """
 import argparse
@@ -33,11 +33,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-# OAuth 鉴权后所有数据请求都走这个 host（公开 www.reddit.com/.json 已被封）
+# OAuth 鉴权后所有稳定数据请求都走这个 host；RSS 模式会 best-effort 尝试 public permalink .json
 BASE = "https://oauth.reddit.com"
 RSS_BASE = "https://www.reddit.com"
 TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
-USER_AGENT = "macos:reddit-analyzer:v0.2 (by /u/learner)"
+USER_AGENT = "macos:reddit-analyzer:v0.3 (by /u/learner)"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 DEFAULT_SUBREDDIT = "popular"
 DEFAULT_POSTS = 5
@@ -136,12 +136,8 @@ def get_top_posts_api(subreddit, limit, time_filter=DEFAULT_TIME):
     return posts
 
 
-def get_top_comments_api(permalink, limit):
-    """取某帖子下高赞评论（API 模式）。"""
-    path = urlsplit(permalink).path if permalink.startswith("http") else permalink
-    url = f"{BASE}{path}.json"
-    data = fetch_json(url, params={"limit": 100, "sort": "top"})
-    # 返回结构是 [帖子, 评论]，评论在 data[1]
+def parse_comment_listing(data, limit):
+    """把 Reddit 帖子 JSON 里的评论列表整理成统一结构。"""
     comment_listing = data[1]["data"]["children"]
     comments = []
     for child in comment_listing:
@@ -158,6 +154,22 @@ def get_top_comments_api(permalink, limit):
         })
     comments.sort(key=lambda c: c["score"], reverse=True)
     return comments[:limit]
+
+
+def get_top_comments_api(permalink, limit):
+    """取某帖子下高赞评论（API 模式）。"""
+    path = urlsplit(permalink).path if permalink.startswith("http") else permalink
+    url = f"{BASE}{path}.json"
+    data = fetch_json(url, params={"limit": 100, "sort": "top"})
+    return parse_comment_listing(data, limit)
+
+
+def get_top_comments_public_json(permalink, limit):
+    """best-effort 用公开 permalink.json 抓评论；失败时交由调用方处理。"""
+    path = urlsplit(permalink).path if permalink.startswith("http") else permalink
+    url = f"{RSS_BASE}{path}.json"
+    data = fetch_json(url, params={"limit": 100, "sort": "top"})
+    return parse_comment_listing(data, limit)
 
 
 def strip_html_text(raw_html):
@@ -231,7 +243,7 @@ def render_markdown(posts, subreddit, time_filter, source):
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     source_label = {
         "api": "Reddit 官方 API（OAuth）",
-        "rss": "Reddit RSS（best-effort）",
+        "rss": "Reddit RSS + public .json（best-effort）",
     }[source]
     lines = [
         f"# Reddit 热帖摘录 · r/{subreddit}",
@@ -241,7 +253,7 @@ def render_markdown(posts, subreddit, time_filter, source):
     ]
     if source == "rss":
         lines.extend([
-            "> 说明：RSS 模式免凭据，但不含可靠的热度分数/评论数，也不抓高赞评论；正文为 feed 摘要。",
+            "> 说明：RSS 模式免凭据发现帖子，并会 best-effort 尝试通过 public `.json` 获取评论；若 403/失败会跳过评论继续输出。热度分数/评论数仍可能缺失，API 仍是更可靠方案。",
             "",
         ])
     for i, post in enumerate(posts, 1):
@@ -274,6 +286,23 @@ def render_markdown(posts, subreddit, time_filter, source):
     return "\n".join(lines)
 
 
+def enrich_comments(posts, limit, fetcher, label, sleep_seconds=1):
+    """逐帖抓评论；失败时保留帖子并记录 warning。"""
+    if limit <= 0:
+        print(f"ℹ️ [{label}] 已设置 -c 0，跳过评论抓取。", file=sys.stderr)
+        return
+    print(f"✅ [{label}] 拿到 {len(posts)} 个帖子，开始抓评论...")
+    for i, post in enumerate(posts, 1):
+        print(f"  [{i}/{len(posts)}] {post['title'][:50]}...")
+        try:
+            post["comments"] = fetcher(post["permalink"], limit)
+            print(f"    ↳ 拿到 {len(post['comments'])} 条评论")
+        except Exception as e:
+            print(f"    ⚠️ 评论抓取失败：{e}", file=sys.stderr)
+            post["comments"] = []
+        time.sleep(sleep_seconds)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Reddit 热帖摘录工具（支持 API / RSS）")
     parser.add_argument(
@@ -295,7 +324,7 @@ def main():
         "--comments",
         type=int,
         default=DEFAULT_COMMENTS,
-        help=f"每帖取多少条高赞评论（默认{DEFAULT_COMMENTS}，仅 API 模式生效）",
+        help=f"每帖取多少条高赞评论（默认{DEFAULT_COMMENTS}；API 稳定，RSS 走 public .json best-effort；设为 0 可跳过）",
     )
     parser.add_argument(
         "-t",
@@ -311,22 +340,14 @@ def main():
         authenticate()
         print(f"📡 [API] 抓取 r/{args.subreddit} 的 top {args.posts} 帖（{args.time}）...")
         posts = get_top_posts_api(args.subreddit, args.posts, args.time)
-        print(f"✅ 拿到 {len(posts)} 个帖子，开始抓评论...")
-        for i, post in enumerate(posts, 1):
-            print(f"  [{i}/{len(posts)}] {post['title'][:50]}...")
-            try:
-                post["comments"] = get_top_comments_api(post["permalink"], args.comments)
-            except Exception as e:
-                print(f"    ⚠️ 评论抓取失败：{e}", file=sys.stderr)
-                post["comments"] = []
-            time.sleep(1)  # 友好限速，避免被 Reddit 限流
+        enrich_comments(posts, args.comments, get_top_comments_api, "API")
     else:
         print(f"📡 [RSS] 抓取 r/{args.subreddit} 的 top feed（{args.time}，best-effort）...")
-        print("ℹ️ RSS 模式只抓帖子与摘要，不抓高赞评论；热度分数/评论数可能缺失。", file=sys.stderr)
+        print("ℹ️ RSS 模式先抓帖子，再尝试用每帖 permalink + .json 抓评论；若 403/失败会跳过。", file=sys.stderr)
         if args.time != DEFAULT_TIME:
             print("ℹ️ RSS 通过 /top/.rss?t=... 获取结果，排序语义不保证与 API 完全一致。", file=sys.stderr)
         posts = get_top_posts_rss(args.subreddit, args.posts, args.time)
-        print(f"✅ RSS 解析完成，拿到 {len(posts)} 个帖子")
+        enrich_comments(posts, args.comments, get_top_comments_public_json, "RSS/public-json")
 
     md = render_markdown(posts, args.subreddit, args.time, args.source)
     out = args.output or f"reddit_{args.subreddit}_{args.source}_{datetime.now().strftime('%Y%m%d')}.md"
