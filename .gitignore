@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 reddit_*.md
 .env
+output/
+*.egg-info/
