@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 notebooklm = [
-  "notebooklm-py[browser]>=0.7.1",
+  "notebooklm-py[browser]>=0.7.1,<0.8",
 ]
 
 [project.scripts]

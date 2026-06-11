@@ -13,7 +13,8 @@
 - **输出 artifact**
   - bilingual Markdown
   - JSON
-  - NotebookLM bundle（第一阶段先做 bundle/export，不直接自动发布）
+  - NotebookLM bundle
+  - NotebookLM auto publish receipt / blog draft（可选）
 
 ## 为什么重写
 
@@ -47,19 +48,33 @@ python -m content_pipeline run
 pip3 install -e .
 ```
 
-如果你未来要直接接 `notebooklm-py` 做自动发布，可以额外安装：
+如果你要启用 NotebookLM 自动发布：
 
 ```bash
 pip3 install -e .[notebooklm]
 playwright install chromium
 ```
 
+## NotebookLM 首次登录
+
+自动发布依赖本地 NotebookLM 登录态。首次使用前先做：
+
+```bash
+! notebooklm login
+! notebooklm auth check --test --json
+```
+
+说明：
+- `notebooklm-py` 是非官方库
+- 首次登录是交互式
+- 自动发布失败不应该影响本地 JSON / Markdown 输出
+
 ## 通用 CLI
 
 ### Reddit API
 
 ```bash
-python3 -m content_pipeline run \
+PYTHONPATH=src python3 -m content_pipeline run \
   --source reddit \
   --mode api \
   --subreddit technology \
@@ -72,7 +87,7 @@ python3 -m content_pipeline run \
 ### Reddit RSS
 
 ```bash
-python3 -m content_pipeline run \
+PYTHONPATH=src python3 -m content_pipeline run \
   --source reddit \
   --mode rss \
   --subreddit Python \
@@ -82,47 +97,58 @@ python3 -m content_pipeline run \
   --outputs bilingual_markdown json
 ```
 
-### YouTube
+### YouTube + NotebookLM bundle
 
 ```bash
-python3 -m content_pipeline run \
+PYTHONPATH=src python3 -m content_pipeline run \
   --source youtube \
   --url "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
   --languages zh,en \
   --outputs notebooklm_bundle json
 ```
 
+### YouTube + NotebookLM auto publish
+
+```bash
+PYTHONPATH=src python3 -m content_pipeline run \
+  --source youtube \
+  --url "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
+  --outputs notebooklm_bundle json \
+  --notebooklm-publisher auto_bundle \
+  --notebooklm-profile default \
+  --notebooklm-title "YouTube Auto Publish" \
+  --notebooklm-blog-prompt "请把这些内容整理成一篇可发布的中文博客文章"
+```
+
 ### Text
 
 ```bash
-python3 -m content_pipeline run \
+PYTHONPATH=src python3 -m content_pipeline run \
   --source text \
   --text-file ./fixtures/sample.txt \
   --languages zh,en \
   --outputs bilingual_markdown json notebooklm_bundle
 ```
 
-### Image
+## NotebookLM publisher 模式
 
-```bash
-python3 -m content_pipeline run \
-  --source image \
-  --file ./fixtures/sample.png \
-  --title "Sample image" \
-  --languages zh,en \
-  --outputs bilingual_markdown json
-```
+你现在可以选：
 
-### Video
+- `--notebooklm-publisher bundle`
+  - 只生成本地 `notebooklm_bundle/`
+- `--notebooklm-publisher auto`
+  - 只尝试自动发布到 NotebookLM
+  - 如果失败，会生成本地 publish receipt，但不会静默降级成 bundle
+- `--notebooklm-publisher auto_bundle`
+  - 先生成 bundle，再自动发布
+  - 这是最推荐的模式
 
-```bash
-python3 -m content_pipeline run \
-  --source video \
-  --file ./fixtures/sample.mp4 \
-  --title "Sample video" \
-  --languages zh,en \
-  --outputs bilingual_markdown json notebooklm_bundle
-```
+可用参数：
+
+- `--notebooklm-storage`
+- `--notebooklm-profile`
+- `--notebooklm-title`
+- `--notebooklm-blog-prompt`
 
 ## Reddit API 凭据
 
@@ -141,46 +167,31 @@ export REDDIT_CLIENT_SECRET=你的client_secret
 
 ```text
 output/
-  reddit_technology_20260611_103015/
-    bilingual.md
+  youtube_watch-v-dqw4w9wgxcq_20260611_163000/
     pipeline.json
+    bilingual.md
     notebooklm_bundle/
       manifest.json
       README.md
       documents/
       assets/
-```
-
-## 架构目录
-
-```text
-src/content_pipeline/
-  cli.py
-  config.py
-  domain/
-  pipeline/
-  providers/
-  translators/
-  generators/
-  renderers/
-  publishers/notebooklm/
-  io/
+    notebooklm_publish/
+      result.json
+      blog_youtube-auto-publish-blog-draft.md
 ```
 
 ## 当前默认实现说明
 
-这次重写重点是**架构彻底抽象好**，不是硬绑某个单一生成后端：
+这套架构的核心是**pipeline 稳定 + provider 可替换**：
 
 - Reddit API / RSS 已迁移为 provider
 - Text / image / video / YouTube 已有统一入口
 - bilingual 输出已打通
-- NotebookLM 第一阶段输出 bundle
-- translation / transcription / 自动 NotebookLM 发布目前采用可插拔接口
-
-默认 translator 是一个 **placeholder translator**：
-
-- 它会保留原文并明确标记“尚未配置真实翻译后端”
-- 目的是先把 pipeline、artifact、接口、数据模型彻底稳定下来
-- 后续可直接替换成真实翻译服务而不改主链路
+- NotebookLM 现在支持：
+  - `bundle`
+  - `auto`
+  - `auto_bundle`
+- translation 仍然是 placeholder translator
+- image/video 仍然是 metadata-first，等待后续 OCR / transcription provider
 
 `reddit_analyzer.py` 已退役，不再是主入口。

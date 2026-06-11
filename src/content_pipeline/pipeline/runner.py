@@ -69,10 +69,18 @@ class PipelineRunner:
         context.add_trace(f"translated_documents={len(context.translated_documents)}")
         print(f"[INFO] translated documents={len(context.translated_documents)}")
 
+        notebooklm_options = dict(request.options.get("notebooklm", {}))
+        selected_notebooklm_publisher = notebooklm_options.get("publisher") or self.config.default_notebooklm_publisher
+
         for output_name in request.normalized_outputs():
             if output_name == "notebooklm_bundle":
-                publisher = self.notebooklm_registry.get(self.config.default_notebooklm_publisher)
-                artifacts = publisher.publish(context, self.store)
+                try:
+                    publisher = self.notebooklm_registry.get(selected_notebooklm_publisher)
+                    print(f"[INFO] notebooklm publisher={selected_notebooklm_publisher}")
+                    artifacts = publisher.publish(context, self.store, self.config)
+                except Exception as exc:  # noqa: BLE001
+                    context.add_error(f"NotebookLM publish failed: {exc}")
+                    artifacts = []
             else:
                 renderer = self.renderer_registry.get(output_name)
                 artifacts = renderer.render(context, self.store)

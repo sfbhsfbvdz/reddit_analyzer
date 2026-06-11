@@ -35,3 +35,4 @@ class OutputType(str, Enum):
     BILINGUAL_MARKDOWN = "bilingual_markdown"
     JSON = "json"
     NOTEBOOKLM_BUNDLE = "notebooklm_bundle"
+    NOTEBOOKLM_PUBLISH = "notebooklm_publish"

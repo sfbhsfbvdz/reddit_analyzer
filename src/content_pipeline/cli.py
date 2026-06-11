@@ -12,7 +12,7 @@ from content_pipeline.pipeline import PipelineRunner
 def _split_csv(values: Optional[List[str]], fallback: List[str]) -> List[str]:
     if not values:
         return fallback
-    flattened: list[str] = []
+    flattened: List[str] = []
     for raw in values:
         flattened.extend(part.strip() for part in raw.split(","))
     return [value for value in flattened if value]
@@ -42,6 +42,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Outputs to build, comma or space separated",
     )
     run.add_argument("--output-dir", default="output", help="Base output directory")
+    run.add_argument(
+        "--notebooklm-publisher",
+        choices=["bundle", "auto", "auto_bundle"],
+        default="",
+        help="NotebookLM publish mode: local bundle only, auto publish only, or auto publish plus bundle",
+    )
+    run.add_argument("--notebooklm-storage", default="", help="Path to notebooklm storage_state.json or profile storage root")
+    run.add_argument("--notebooklm-profile", default="", help="NotebookLM profile name to load from storage")
+    run.add_argument("--notebooklm-title", default="", help="Override NotebookLM notebook title")
+    run.add_argument("--notebooklm-blog-prompt", default="", help="Optional prompt to ask NotebookLM after sources are added")
     return parser
 
 
@@ -63,6 +73,15 @@ def main() -> None:
         languages=_split_csv(args.languages, ["zh", "en"]),
         outputs=_split_csv(args.outputs, ["bilingual_markdown", "json", "notebooklm_bundle"]),
         output_dir=args.output_dir,
+        options={
+            "notebooklm": {
+                "publisher": args.notebooklm_publisher,
+                "storage": args.notebooklm_storage,
+                "profile": args.notebooklm_profile,
+                "title": args.notebooklm_title,
+                "blog_prompt": args.notebooklm_blog_prompt,
+            }
+        },
     )
     config = load_config(request.output_dir)
     runner = PipelineRunner(config)

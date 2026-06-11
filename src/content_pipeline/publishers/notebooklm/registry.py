@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .auto import NotebookLMAutoBundlePublisher, NotebookLMAutoPublisher
 from .base import NotebookLMBundlePublisher, NotebookLMPublisher
 
 
@@ -19,4 +20,6 @@ class NotebookLMPublisherRegistry:
 def create_default_notebooklm_registry() -> NotebookLMPublisherRegistry:
     registry = NotebookLMPublisherRegistry()
     registry.register(NotebookLMBundlePublisher())
+    registry.register(NotebookLMAutoPublisher())
+    registry.register(NotebookLMAutoBundlePublisher())
     return registry
